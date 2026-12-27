@@ -14,32 +14,6 @@ Sources (IPv4 only, IPv6 variants intentionally skipped):
   4. gaoyifan/china-operator-ip      ip-lists/china.txt
   5. blackmatrix7/ios_rule_script    Cloud/CloudCN/CloudCN.list
 
-Clang.CN trust filter
----------------------
-Clang.CN collects by BGP AS registration country, so it also contains IP
-space that is *registered* to Chinese entities but physically located
-abroad (Hong Kong / Singapore / US datacenters), plus space registered to
-"geo-faking" providers such as Malakmadze Web LLC (Georgia) that declare
-themselves as CN.
-
-Verified samples that Clang.CN wrongly lists as China:
-  162.222.90.0/24  GE  Malakmadze Web LLC
-  5.255.61.0/24    GE  Malakmadze Web LLC
-  31.222.234.0/24  US  Malakmadze Web LLC
-  77.216.50.0/23   SE  Tele2 Sverige AB
-  79.175.67.0/24   ID  PT. INDUSTRI KREATIF DIGITAL
-  94.118.188.0/23  SG  Datawave Global LLC
-  ... and 17 more
-
-Including these makes foreign sites resolve as "domestic" and therefore
-bypass the proxy. This broke ip111.cn's overseas probe: us.ip111.cn
-resolves to 162.222.90.70 and was routed direct, showing the real ISP IP
-instead of the proxy IP.
-
-The other four sources use actual geolocation and do not have this
-problem, so a segment is dropped when Clang.CN is the *only* source that
-lists it. Measured cost: 171k addresses out of 357M (0.048%).
-
 Outputs:
   dist/geoip-cn.srs    sing-box binary rule-set
   dist/geoip-cn.txt    plain CIDR list, one per line
@@ -53,9 +27,6 @@ import sys
 import urllib.request
 from datetime import datetime, timezone
 
-# (cache filename, format, url, trust_level)
-#   "trusted"    : geolocation-based source, always accepted
-#   "clang"      : BGP-AS based source, only accepted when corroborated
 SOURCES = [
     ("china_ip_list.txt", "plain",
      "https://raw.githubusercontent.com/17mon/china_ip_list/master/china_ip_list.txt",
@@ -74,7 +45,7 @@ SOURCES = [
      "trusted"),
 ]
 
-UA = {"User-Agent": "sing-geoip-cn-builder/1.1 (+https://github.com/PHCSJC/sing-geoip-cn)"}
+UA = {"User-Agent": "sing-geoip-cn-builder/1.2 (+https://github.com/PHCSJC/sing-geoip-cn)"}
 CACHE = "cache"
 DIST = "dist"
 
@@ -142,20 +113,23 @@ def to_ranges(nets):
 
 
 def subtract(ranges_a, ranges_b):
-    """Return the parts of ranges_a not covered by ranges_b."""
+    """Return the parts of ranges_a not covered by ranges_b (two-pointer O(N+M))."""
     out = []
+    j = 0
+    nb = len(ranges_b)
     for s, e in ranges_a:
         cur = s
-        for bs, be in ranges_b:
-            if be < cur:
-                continue
-            if bs > e:
-                break
+        while j < nb and ranges_b[j][1] < cur:
+            j += 1
+        k = j
+        while k < nb and ranges_b[k][0] <= e:
+            bs, be = ranges_b[k]
             if bs > cur:
                 out.append((cur, min(bs - 1, e)))
             cur = max(cur, be + 1)
             if cur > e:
                 break
+            k += 1
         if cur <= e:
             out.append((cur, e))
     return out
@@ -176,7 +150,8 @@ def main():
 
     trusted_nets = []
     clang_nets = []
-    failed = []
+    failed_trusted = []
+    failed_other = []
 
     log("== downloading sources ==")
     for name, kind, url, trust in SOURCES:
@@ -186,20 +161,35 @@ def main():
             if os.path.exists(path):
                 log("  -> using previously cached copy")
             else:
-                failed.append(name)
+                if trust == "trusted":
+                    failed_trusted.append(name)
+                else:
+                    failed_other.append(name)
                 continue
         nets = parse(path, kind)
         log("  parsed  %-22s %5d IPv4 networks [%s]" % (name, len(nets), trust))
+        if not nets:
+            if trust == "trusted":
+                failed_trusted.append(name + " (empty)")
+            else:
+                failed_other.append(name + " (empty)")
+            continue
         if trust == "clang":
             clang_nets.extend(nets)
         else:
             trusted_nets.extend(nets)
 
+    # Refuse to publish a silently degraded rule-set in CI when any trusted
+    # source is missing without a cached fallback.
+    if failed_trusted:
+        log("ERROR: missing trusted source(s) with no cache: %s" % ", ".join(failed_trusted))
+        log("Aborting to avoid committing a degraded geoip-cn rule-set.")
+        return 1
     if not trusted_nets and not clang_nets:
         log("ERROR: no networks parsed at all")
         return 1
-    if failed:
-        log("WARN: %d source(s) unavailable: %s" % (len(failed), ", ".join(failed)))
+    if failed_other:
+        log("WARN: optional source(s) unavailable: %s" % ", ".join(failed_other))
 
     log("")
     log("== applying Clang.CN trust filter ==")
@@ -241,7 +231,7 @@ def main():
 
     src = {"version": 3, "rules": [{"ip_cidr": cidrs}]}
     src_path = os.path.join(CACHE, "rule-set-src.json")
-    with open(src_path, "w", encoding="utf-8") as f:
+    with open(src_path, "w", encoding="utf-8", newline="\n") as f:
         json.dump(src, f, ensure_ascii=False, separators=(",", ":"))
     log("  wrote %s" % src_path)
 

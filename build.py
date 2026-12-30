@@ -3,16 +3,19 @@
 """
 Build geoip-cn rule-set for sing-box (IPv4 only).
 
-Aggregates the same five public China-IP sources that
-alecthw/mmdb_china_ip_list currently uses, then compiles the result into
+Aggregates the five public China-IP sources that
+alecthw/mmdb_china_ip_list uses, plus official APNIC delegated CN IPv4
+allocations and IPdeny CN zone, then compiles the result into
 sing-box native binary rule-set format (.srs).
 
 Sources (IPv4 only, IPv6 variants intentionally skipped):
-  1. 17mon/china_ip_list            china_ip_list.txt
-  2. metowolf/iplist (纯真 CN)       special/china.txt
-  3. ispip.clang.cn (Clang.CN)      all_cn.txt
-  4. gaoyifan/china-operator-ip      ip-lists/china.txt
-  5. blackmatrix7/ios_rule_script    Cloud/CloudCN/CloudCN.list
+  1. 17mon/china_ip_list            china_ip_list.txt          [trusted]
+  2. metowolf/iplist (纯真 CN)       special/china.txt          [trusted]
+  3. ispip.clang.cn (Clang.CN)      all_cn.txt                 [clang, trust-filtered]
+  4. gaoyifan/china-operator-ip      ip-lists/china.txt         [trusted]
+  5. blackmatrix7/ios_rule_script    Cloud/CloudCN/CloudCN.list [trusted]
+  6. APNIC delegated-apnic-latest    CN|ipv4                    [optional_trusted]
+  7. ipdeny.com                      countries/cn.zone          [optional_trusted]
 
 Outputs:
   dist/geoip-cn.srs    sing-box binary rule-set
@@ -43,9 +46,44 @@ SOURCES = [
     ("cloud_cn.list", "clash",
      "https://raw.githubusercontent.com/blackmatrix7/ios_rule_script/master/rule/Clash/Cloud/CloudCN/CloudCN.list",
      "trusted"),
+    ("apnic_cn.txt", "apnic",
+     "https://ftp.apnic.net/apnic/stats/apnic/delegated-apnic-latest",
+     "optional_trusted"),
+    ("ipdeny_cn.zone", "plain",
+     "https://www.ipdeny.com/ipblocks/data/countries/cn.zone",
+     "optional_trusted"),
 ]
 
-UA = {"User-Agent": "sing-geoip-cn-builder/1.2 (+https://github.com/PHCSJC/sing-geoip-cn)"}
+# Safety guards: refuse to publish if coverage collapses/explodes or benchmark IPs regress.
+MIN_TOTAL_IPS = 300_000_000
+MAX_TOTAL_IPS = 450_000_000
+MIN_CIDRS = 5_000
+MUST_HIT_IPS = [
+    "119.29.29.29",
+    "223.5.5.5",
+    "110.242.69.21",
+]
+MUST_MISS_IPS = [
+    "8.8.8.8",
+    "1.1.1.1",
+    "9.9.9.9",
+    "104.16.124.96",
+    "104.21.70.10",
+    "172.67.217.175",
+    "142.251.34.78",
+    "142.251.152.119",
+    "140.82.112.22",
+    "151.101.0.81",
+    "20.205.243.166",
+    # Clang.CN false positives regression guard
+    "162.222.90.70",
+    "5.255.61.1",
+    "31.222.234.1",
+    "77.216.50.1",
+    "94.118.188.1",
+]
+
+UA = {"User-Agent": "sing-geoip-cn-builder/1.3 (+https://github.com/PHCSJC/sing-geoip-cn)"}
 CACHE = "cache"
 DIST = "dist"
 
@@ -81,6 +119,21 @@ def parse(path, kind):
         for line in f:
             s = line.strip()
             if not s or s.startswith("#"):
+                continue
+            if kind == "apnic":
+                parts = s.split("|")
+                if len(parts) < 7 or parts[1] != "CN" or parts[2] != "ipv4":
+                    continue
+                try:
+                    start = int(ipaddress.IPv4Address(parts[3]))
+                    cnt = int(parts[4])
+                    if cnt <= 0:
+                        continue
+                    end = min(start + cnt - 1, 0xFFFFFFFF)
+                    nets.extend(ipaddress.summarize_address_range(
+                        ipaddress.IPv4Address(start), ipaddress.IPv4Address(end)))
+                except ValueError:
+                    bad += 1
                 continue
             if kind == "clash":
                 if s.startswith("IP-CIDR,"):
@@ -144,6 +197,21 @@ def ranges_to_networks(ranges):
     return list(ipaddress.collapse_addresses(nets))
 
 
+def contains_ip(ranges, ip_str):
+    v = int(ipaddress.IPv4Address(ip_str))
+    lo, hi = 0, len(ranges) - 1
+    while lo <= hi:
+        mid = (lo + hi) // 2
+        s, e = ranges[mid]
+        if v < s:
+            hi = mid - 1
+        elif v > e:
+            lo = mid + 1
+        else:
+            return True
+    return False
+
+
 def main():
     os.makedirs(CACHE, exist_ok=True)
     os.makedirs(DIST, exist_ok=True)
@@ -179,8 +247,6 @@ def main():
         else:
             trusted_nets.extend(nets)
 
-    # Refuse to publish a silently degraded rule-set in CI when any trusted
-    # source is missing without a cached fallback.
     if failed_trusted:
         log("ERROR: missing trusted source(s) with no cache: %s" % ", ".join(failed_trusted))
         log("Aborting to avoid committing a degraded geoip-cn rule-set.")
@@ -216,11 +282,30 @@ def main():
     all_nets = trusted_nets + clang_nets
     merged = list(ipaddress.collapse_addresses(all_nets))
     merged.sort(key=lambda n: (int(n.network_address), n.prefixlen))
+    merged_ranges = to_ranges(merged)
 
     total = sum(n.num_addresses for n in merged)
     log("  raw entries     : %d" % len(all_nets))
     log("  after collapse  : %d" % len(merged))
     log("  address coverage: %d (%.2f 亿)" % (total, total / 1e8))
+
+    log("")
+    log("== safety assertions ==")
+    if total < MIN_TOTAL_IPS or total > MAX_TOTAL_IPS:
+        log("ERROR: total IPv4 count %d outside safe range [%d, %d]" % (total, MIN_TOTAL_IPS, MAX_TOTAL_IPS))
+        return 1
+    if len(merged) < MIN_CIDRS:
+        log("ERROR: CIDR count %d below minimum %d" % (len(merged), MIN_CIDRS))
+        return 1
+    for ip in MUST_HIT_IPS:
+        if not contains_ip(merged_ranges, ip):
+            log("ERROR: must-hit China IP missing: %s" % ip)
+            return 1
+    for ip in MUST_MISS_IPS:
+        if contains_ip(merged_ranges, ip):
+            log("ERROR: must-miss foreign/proxy IP included: %s" % ip)
+            return 1
+    log("  all safety assertions passed (%d hit, %d miss)" % (len(MUST_HIT_IPS), len(MUST_MISS_IPS)))
 
     cidrs = [str(n) for n in merged]
 
